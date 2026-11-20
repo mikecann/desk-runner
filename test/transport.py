@@ -316,6 +316,61 @@ class StartupTests(unittest.TestCase):
                 self.connect()
         client.sendall.assert_not_called()
 
+    def kickstart_without_gui_session(self, console, session=False):
+        client = mock.MagicMock()
+        client.connect.side_effect = ConnectionRefusedError(errno.ECONNREFUSED, "not ready")
+        failure = subprocess.CalledProcessError(
+            125, "launchctl", stderr=b'Could not kickstart service "com.mikecann.desk-runner": '
+                                     b'125: Domain does not support specified action\n')
+        with mock.patch.object(self.globals["socket"], "socket", return_value=client), \
+             mock.patch.object(self.globals["os"].path, "isfile", return_value=True), \
+             mock.patch.object(self.globals["subprocess"], "run", side_effect=failure), \
+             mock.patch.dict(self.globals, console_user=lambda: console, gui_session_exists=lambda: session):
+            with self.assertRaises(OSError) as raised:
+                self.connect()
+        client.sendall.assert_not_called()
+        return raised.exception
+
+    def test_logged_out_console_says_to_log_in(self):
+        me = self.globals["pwd"].getpwuid(os.getuid()).pw_name
+        host = os.uname().nodename.split(".")[0]
+        for console, shown in [("root", "login window"), ("ademark", "ademark")]:
+            with self.subTest(console=console):
+                error = self.kickstart_without_gui_session(console)
+                self.assertIsInstance(error, self.globals["NoGuiSession"])
+                self.assertEqual(str(error), f"{me} isn't logged in at {host}'s screen (console: {shown}); "
+                                             "log in there, Desk Runner needs a GUI session")
+
+    def test_own_console_keeps_launchctl_detail(self):
+        me = self.globals["pwd"].getpwuid(os.getuid()).pw_name
+        for console in [me, None]:
+            with self.subTest(console=console):
+                error = self.kickstart_without_gui_session(console)
+                self.assertNotIsInstance(error, self.globals["NoGuiSession"])
+                self.assertIn("could not start the registered Desk Runner agent", str(error))
+                self.assertIn("125: Domain does not support", str(error))
+
+    def test_switched_away_session_keeps_launchctl_detail(self):
+        error = self.kickstart_without_gui_session("ademark", session=True)
+        self.assertNotIsInstance(error, self.globals["NoGuiSession"])
+        self.assertIn("could not start the registered Desk Runner agent", str(error))
+
+    def test_console_user_reads_console_owner(self):
+        self.assertEqual(self.globals["console_user"](),
+                         self.globals["pwd"].getpwuid(os.stat("/dev/console").st_uid).pw_name)
+        with mock.patch.object(self.globals["os"], "stat", side_effect=FileNotFoundError):
+            self.assertIsNone(self.globals["console_user"]())
+
+    def test_no_gui_session_report_skips_launchctl_hint(self):
+        failure = self.globals["NoGuiSession"]("mikeysee isn't logged in at tinker-desk's screen")
+        stderr = io.StringIO()
+        with mock.patch.dict(self.globals, connect_client=mock.Mock(side_effect=failure)), \
+             mock.patch.object(self.globals["sys"], "argv", ["desk", "true"]), \
+             mock.patch.object(self.globals["sys"], "stderr", stderr):
+            self.assertEqual(self.globals["main"]("id"), 255)
+        self.assertEqual(stderr.getvalue(), "Cannot connect to Desk Runner: mikeysee isn't logged in at "
+                                            "tinker-desk's screen; no command was submitted.\n")
+
 
 @unittest.skipUnless(SERVER, "set DESK_RUNNER_TEST_BINARY for isolated Swift tests")
 class ServerTests(ClientHarness):

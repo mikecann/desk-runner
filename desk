@@ -9,6 +9,7 @@ Accessibility permission.
 import errno
 import json
 import os
+import pwd
 import select
 import socket
 import stat
@@ -29,6 +30,27 @@ APP = os.path.expanduser("~/Applications/Desk Runner.app")
 # launchd can throttle a rapid respawn for 10 seconds; leave room for startup.
 STARTUP_TIMEOUT = 15.0
 SERVICE_LABEL = f"gui/{os.getuid()}/com.mikecann.desk-runner"
+
+
+class NoGuiSession(OSError):
+    """Our GUI login session doesn't exist, so launchd has no gui/<uid> domain."""
+
+
+def console_user():
+    """Who owns the screen: a user's name, root at the login window, or None."""
+    try:
+        return pwd.getpwuid(os.stat("/dev/console").st_uid).pw_name
+    except (OSError, KeyError):
+        return None
+
+
+def gui_session_exists():
+    try:
+        return subprocess.run(["/bin/launchctl", "print", f"gui/{os.getuid()}"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=5).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return True
 
 
 def report(message: str) -> None:
@@ -87,6 +109,15 @@ def _connect_client():
         detail = getattr(error, "stderr", None)
         if isinstance(detail, bytes):
             detail = detail.decode(errors="replace").strip()[:500]
+        # launchctl's 125 ("Domain does not support specified action") reads like
+        # a broken agent, but means gui/<uid> is missing: we're not logged in.
+        # With fast user switching we can be logged in behind someone else.
+        me, console = pwd.getpwuid(os.getuid()).pw_name, console_user()
+        if console not in (None, me) and not gui_session_exists():
+            raise NoGuiSession(
+                f"{me} isn't logged in at {os.uname().nodename.split('.')[0]}'s screen "
+                f"(console: {'login window' if console == 'root' else console}); "
+                "log in there, Desk Runner needs a GUI session") from error
         raise OSError(errno.ECONNREFUSED,
                       f"could not start the registered Desk Runner agent: {detail or error}") from error
     while True:
@@ -111,6 +142,9 @@ def main(request_id: str) -> int:
     started = time.monotonic()
     try:
         client = connect_client()
+    except NoGuiSession as error:
+        report(f"Cannot connect to Desk Runner: {error}; no command was submitted.")
+        return TRANSPORT_ERROR
     except OSError as error:
         report(f"Cannot connect to Desk Runner ({error}); no command was submitted. "
                f"Check its login agent with: /bin/launchctl print {SERVICE_LABEL}")
