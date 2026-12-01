@@ -219,9 +219,10 @@ case "click", "rightclick":
     }
 case "drag":
     // Check every number before the button goes down: one that's missing or
-    // can't be used mid-drag would crash with the left button held.
-    guard (4...5).contains(args.count), n.count == args.count, n.allSatisfy(\.isFinite), n.count < 5 || n[4] >= 0 else {
-        print("usage: deskctl drag X1 Y1 X2 Y2 [seconds]")
+    // can't be used mid-drag would crash with the left button held. Ten minutes
+    // at most, as glide counts its steps in an Int.
+    guard (4...5).contains(args.count), n.count == args.count, n.allSatisfy(\.isFinite), n.count < 5 || (0...600).contains(n[4]) else {
+        print("usage: deskctl drag X1 Y1 X2 Y2 [seconds, up to 600]")
         exit(2)
     }
     glide(to: CGPoint(x: n[0], y: n[1]), seconds: 0.5)
