@@ -68,7 +68,7 @@ are sent SIGTERM, then SIGKILL two seconds later. A small guard process per
 command does this, so it works even when Desk Runner is gone, and Desk Runner
 stops the command itself if the guard is killed. Anything the
 command already did (a click, a file) stays done, so check before retrying.
-`deskctl` lets go of held keys and a dragged mouse button when it's stopped.
+`deskctl` lets go of held keys and mouse buttons when it's stopped.
 
 Background jobs that are still running when the command exits normally are
 left alone while Desk Runner is running; their output is discarded. Updates

@@ -74,12 +74,12 @@ func postKey(_ code: CGKeyCode, down: Bool, flags: CGEventFlags) {
 }
 
 // Modifiers that are down right now, so a Ctrl-C or kill during `hold` can let
-// them go instead of leaving the desk with Shift stuck down. Same for a drag:
-// Desk Runner stops a command whose client goes away, and a drag cut off
-// mid-way would otherwise leave the left button held.
+// them go instead of leaving the desk with Shift stuck down. Same for a mouse
+// button (a drag's, or a click's between its down and up): Desk Runner stops a
+// command whose client goes away, and one cut off there would leave it held.
 var modifiersDown: [CGKeyCode] = []
 var keyDown: CGKeyCode?
-var dragButtonDown = false
+var buttonUp: (() -> Void)?
 let stateLock = NSLock()
 // The cleanup posts CoreGraphics events, which isn't safe inside a signal
 // handler (the main thread may be inside CoreGraphics holding its locks). So
@@ -92,7 +92,7 @@ let signalSources = [SIGINT, SIGTERM, SIGHUP].map { sig -> DispatchSourceSignal 
         stateLock.lock()
         if let keyDown { postKey(keyDown, down: false, flags: []) }
         for code in modifiersDown.reversed() { postKey(code, down: false, flags: []) }
-        if dragButtonDown { post(.leftMouseUp, pointer()) }
+        buttonUp?()
         exit(128 + sig)
     }
     source.resume()
@@ -206,15 +206,27 @@ case "click", "rightclick":
     let count = command == "click" && n.count > 2 ? Int64(n[2]) : 1
     let right = command == "rightclick"
     for i in 1...count {
+        stateLock.lock()
+        buttonUp = { post(right ? .rightMouseUp : .leftMouseUp, p, right ? .right : .left, clicks: i) }
         post(right ? .rightMouseDown : .leftMouseDown, p, right ? .right : .left, clicks: i)
+        stateLock.unlock()
         usleep(60_000)
-        post(right ? .rightMouseUp : .leftMouseUp, p, right ? .right : .left, clicks: i)
+        stateLock.lock()
+        buttonUp?()
+        buttonUp = nil
+        stateLock.unlock()
         usleep(80_000)
     }
 case "drag":
+    // Check every number before the button goes down: one that's missing or
+    // can't be used mid-drag would crash with the left button held.
+    guard (4...5).contains(args.count), n.count == args.count, n.allSatisfy(\.isFinite), n.count < 5 || n[4] >= 0 else {
+        print("usage: deskctl drag X1 Y1 X2 Y2 [seconds]")
+        exit(2)
+    }
     glide(to: CGPoint(x: n[0], y: n[1]), seconds: 0.5)
     stateLock.lock()
-    dragButtonDown = true
+    buttonUp = { post(.leftMouseUp, pointer()) }
     post(.leftMouseDown, CGPoint(x: n[0], y: n[1]))
     stateLock.unlock()
     usleep(120_000)
@@ -222,7 +234,7 @@ case "drag":
     usleep(120_000)
     stateLock.lock()
     post(.leftMouseUp, CGPoint(x: n[2], y: n[3]))
-    dragButtonDown = false
+    buttonUp = nil
     stateLock.unlock()
 case "type":
     type(args[0], perKey: args.count > 1 ? Double(args[1]) ?? 0.04 : 0.04)
@@ -238,12 +250,22 @@ case "scroll":
     }
 case "button":
     let p = pointer()
-    for type in [CGEventType.otherMouseDown, .otherMouseUp] {
+    let number = Int64(n[0])
+    func postOther(_ type: CGEventType) {
         let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: p, mouseButton: .center)
-        event?.setIntegerValueField(.mouseEventButtonNumber, value: Int64(n[0]))
+        event?.setIntegerValueField(.mouseEventButtonNumber, value: number)
         event?.post(tap: .cghidEventTap)
-        usleep(80_000)
     }
+    stateLock.lock()
+    buttonUp = { postOther(.otherMouseUp) }
+    postOther(.otherMouseDown)
+    stateLock.unlock()
+    usleep(80_000)
+    stateLock.lock()
+    buttonUp?()
+    buttonUp = nil
+    stateLock.unlock()
+    usleep(80_000)
 case "windows":
     windows(app: args.first)
 case "pos":
