@@ -49,7 +49,23 @@ def restore_parked_socket(path: Path):
             raise
         if not os.path.lexists(path):
             parked.rename(path)
-    parked.unlink()
+            return
+    parked.unlink(missing_ok=True)
+
+
+@contextmanager
+def signals_held():
+    """TERM, HUP and INT wait until the block is done, then arrive.
+
+    For the steps an installer mustn't be stopped halfway through: booting the
+    old job out and noting it's out (so the rollback runs), and the rollback.
+    """
+    import signal
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGHUP, signal.SIGINT})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
 
 
 @contextmanager
@@ -87,11 +103,9 @@ def idle_socket(path: Path, is_idle, timeout=10):
             raise BusyError("Desk Runner has queued or active work; leaving it running")
         yield
     finally:
-        if path.exists():
-            # An updated server created a new socket at the original address.
-            parked.unlink(missing_ok=True)
-        else:
-            parked.rename(path)
+        # Back, or dropped if an updated server made a new one at the original
+        # address: without a rename that could land on one launchd just started.
+        restore_parked_socket(path)
 
 
 def service_pid(label):
@@ -172,7 +186,6 @@ def _install_prepared(root, stage, home):
     import os
     import plistlib
     import shutil
-    import signal
     import subprocess
     import time
     import uuid
@@ -223,9 +236,10 @@ def _install_prepared(root, stage, home):
         with guard:
             # Signals wait until stopped says the job is out, so one that comes
             # during the bootout still gets the rollback below.
-            held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGHUP})
             if pid:
-                subprocess.run(["launchctl", "bootout", label], check=True)
+                with signals_held():
+                    subprocess.run(["launchctl", "bootout", label], check=True)
+                    stopped = True
             else:
                 # Recovery from a stopped/crash-looping job is allowed only
                 # while it is still stopped and its old socket is still stale.
@@ -237,9 +251,9 @@ def _install_prepared(root, stage, home):
                 # after login, or throttled) from no job, but a rollback must
                 # load it again or desk's kickstart has nothing to start.
                 loaded = subprocess.run(["launchctl", "print", label], capture_output=True).returncode == 0
-                subprocess.run(["launchctl", "bootout", label], capture_output=True)
-            stopped = True
-            signal.pthread_sigmask(signal.SIG_SETMASK, held)
+                with signals_held():
+                    subprocess.run(["launchctl", "bootout", label], capture_output=True)
+                    stopped = True
             if pid is None:
                 sock.unlink(missing_ok=True)
             if app.exists():
@@ -274,27 +288,30 @@ def _install_prepared(root, stage, home):
             stopped = False
     finally:
         if stopped:
-            subprocess.run(["launchctl", "bootout", label], capture_output=True)
-            if replaced:
-                shutil.rmtree(app)
-            if previous.exists():
-                previous.rename(app)
-            if old_hash is not None:
-                hash_file.write_bytes(old_hash)
-            else:
-                hash_file.unlink(missing_ok=True)
-            if old_agent is not None:
-                agent.write_bytes(old_agent)
-            else:
-                agent.unlink(missing_ok=True)
-            if helper_backup.exists():
-                os.replace(helper_backup, old_helper)
-            else:
-                old_helper.unlink(missing_ok=True)
-            if pid or (loaded and old_agent is not None):
-                subprocess.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(agent)], check=True)
-            if pid:
-                subprocess.run(["launchctl", "kickstart", label], check=True, timeout=15)
+            # The whole rollback, however it started: a signal halfway through it
+            # left the app deleted or the job unloaded.
+            with signals_held():
+                subprocess.run(["launchctl", "bootout", label], capture_output=True)
+                if replaced:
+                    shutil.rmtree(app)
+                if previous.exists():
+                    previous.rename(app)
+                if old_hash is not None:
+                    hash_file.write_bytes(old_hash)
+                else:
+                    hash_file.unlink(missing_ok=True)
+                if old_agent is not None:
+                    agent.write_bytes(old_agent)
+                else:
+                    agent.unlink(missing_ok=True)
+                if helper_backup.exists():
+                    os.replace(helper_backup, old_helper)
+                else:
+                    old_helper.unlink(missing_ok=True)
+                if pid or (loaded and old_agent is not None):
+                    subprocess.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(agent)], check=True)
+                if pid:
+                    subprocess.run(["launchctl", "kickstart", label], check=True, timeout=15)
         if ready.exists():
             shutil.rmtree(ready)
         if installed and previous.exists():

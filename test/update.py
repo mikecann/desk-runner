@@ -130,6 +130,16 @@ class UpdateTests(unittest.TestCase):
         self.assertTrue(self.path.exists())
         self.assertFalse(parked.exists())
 
+    def test_parked_socket_goes_back_where_hard_links_are_refused(self):
+        # The rename fallback, on a volume that won't link a socket: it must not
+        # then try to remove the name it just moved (Gemini's review, 1 Dec 2026).
+        parked = self.path.with_name("runner.update.sock")
+        self.path.rename(parked)
+        with mock.patch("os.link", side_effect=OSError(errno.EPERM, "Operation not permitted")):
+            idle_update.restore_parked_socket(self.path)
+        self.assertTrue(self.path.exists())
+        self.assertFalse(parked.exists())
+
     def test_dead_parked_socket_beside_a_new_one_is_removed(self):
         # Killed after the new service made its socket.
         parked = self.path.with_name("runner.update.sock")
