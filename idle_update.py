@@ -27,6 +27,23 @@ def startup_lock(support, shared=False):
         os.close(fd)
 
 
+def restore_parked_socket(path: Path):
+    """Undo the parking left by an installer that died mid-update (SIGKILL, power loss).
+
+    Call only under the exclusive startup lock, so no live installer owns it.
+    desk refuses every command while the parked name exists.
+    """
+    import os
+    parked = path.with_name("runner.update.sock")
+    if not os.path.lexists(parked):
+        return
+    if os.path.lexists(path):
+        # The new service already made its socket; the parked one is dead.
+        parked.unlink()
+    else:
+        parked.rename(path)
+
+
 @contextmanager
 def idle_socket(path: Path, is_idle, timeout=10):
     """Block new callers, drain the accept queue, then verify existing work is idle.
@@ -36,12 +53,12 @@ def idle_socket(path: Path, is_idle, timeout=10):
     lsof. Sending a permissions request through the renamed socket puts a
     barrier behind those connections in the accept queue. Its reply means
     earlier connections have been accepted and can be counted by is_idle.
+    Callers hold the exclusive startup lock.
     """
+    restore_parked_socket(path)
     if not is_idle():
         raise BusyError("Desk Runner is busy; leaving it running")
     parked = path.with_name("runner.update.sock")
-    if parked.exists():
-        raise BusyError("A Desk Runner update socket already exists")
     path.rename(parked)
     try:
         with socket.socket(socket.AF_UNIX) as barrier:
@@ -165,6 +182,9 @@ def _install_prepared(root, stage, home):
         raise BusyError("Prepared deskctl is missing")
     subprocess.run(["codesign", "--verify", str(staged_app)], check=True)
     pid = service_pid(label)
+    if pid is None:
+        # idle_socket does this when there is a running service to quiet.
+        restore_parked_socket(sock)
     stale_inode = None
     if pid is None and sock.exists():
         stale_inode = sock.stat().st_ino
@@ -189,6 +209,7 @@ def _install_prepared(root, stage, home):
     stopped = False
     replaced = False
     installed = False
+    loaded = False
     try:
         with guard:
             if pid:
@@ -200,6 +221,10 @@ def _install_prepared(root, stage, home):
                     raise BusyError("Desk Runner started during preparation; retry when idle")
                 if sock.exists() and (sock.stat().st_ino != stale_inode or not socket_is_stale(sock)):
                     raise BusyError("Desk Runner's socket changed during preparation")
+                # service_pid can't tell a loaded job with no process (deferred
+                # after login, or throttled) from no job, but a rollback must
+                # load it again or desk's kickstart has nothing to start.
+                loaded = subprocess.run(["launchctl", "print", label], capture_output=True).returncode == 0
                 subprocess.run(["launchctl", "bootout", label], capture_output=True)
             stopped = True
             if pid is None:
@@ -253,8 +278,9 @@ def _install_prepared(root, stage, home):
                 os.replace(helper_backup, old_helper)
             else:
                 old_helper.unlink(missing_ok=True)
-            if pid:
+            if pid or (loaded and old_agent is not None):
                 subprocess.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(agent)], check=True)
+            if pid:
                 subprocess.run(["launchctl", "kickstart", label], check=True, timeout=15)
         if ready.exists():
             shutil.rmtree(ready)
@@ -271,11 +297,18 @@ def _install_prepared(root, stage, home):
 
 if __name__ == "__main__":
     import argparse
+    import signal
     import subprocess
+    import sys
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", type=Path)
     parser.add_argument("root", type=Path)
     args = parser.parse_args()
+    # Python only turns Ctrl-C into an exception. Without these, a TERM (an
+    # agent's tool timeout) or HUP (`ssh -t` dropping) would skip the finally
+    # blocks that put the parked socket back, and desk would refuse everything.
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda number, frame: sys.exit(128 + number))
     try:
         install_prepared(args.root.resolve(), args.stage.resolve())
     except (BusyError, OSError, subprocess.SubprocessError) as error:

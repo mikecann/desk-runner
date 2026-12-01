@@ -4,6 +4,7 @@ from contextlib import nullcontext
 import errno
 import hashlib
 import json
+import os
 import plistlib
 from pathlib import Path
 import socket
@@ -119,6 +120,28 @@ class UpdateTests(unittest.TestCase):
         self.assertTrue(self.path.exists())
         self.assertFalse(self.path.with_name("runner.update.sock").exists())
 
+    def test_socket_parked_by_a_dead_installer_is_put_back(self):
+        # An installer killed (SIGKILL, power loss) with the live socket parked.
+        parked = self.path.with_name("runner.update.sock")
+        self.path.rename(parked)
+        self.start(self.respond_to_barrier)
+        with idle_socket(self.path, lambda: True):
+            self.assertFalse(self.path.exists())
+        self.assertTrue(self.path.exists())
+        self.assertFalse(parked.exists())
+
+    def test_dead_parked_socket_beside_a_new_one_is_removed(self):
+        # Killed after the new service made its socket.
+        parked = self.path.with_name("runner.update.sock")
+        dead = socket.socket(socket.AF_UNIX)
+        dead.bind(str(parked))
+        dead.close()
+        self.start(self.respond_to_barrier)
+        with idle_socket(self.path, lambda: True):
+            pass
+        self.assertTrue(self.path.exists())
+        self.assertFalse(parked.exists())
+
 
 class InstallTests(unittest.TestCase):
     def setUp(self):
@@ -211,6 +234,51 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(calls.call_args.args[0][:2], ["launchctl", "kickstart"])
         self.assertEqual(agent.read_bytes(), old_agent)
         self.assertEqual(self.app_binary.read_bytes(), b"old app")
+
+    def test_rollback_reloads_a_loaded_job_that_was_not_running(self):
+        # Deferred after login: launchctl knows the job, but it has no pid.
+        agent = self.home / "Library/LaunchAgents/com.mikecann.desk-runner.plist"
+        agent.parent.mkdir(parents=True)
+        old_agent = plistlib.dumps({"Label": "com.mikecann.desk-runner"})
+        agent.write_bytes(old_agent)
+        for print_status, expected in [(0, 2), (113, 1)]:
+            with self.subTest(loaded=print_status == 0):
+                bootstraps = 0
+                def run(command, **kwargs):
+                    nonlocal bootstraps
+                    if command[:2] == ["launchctl", "print"]:
+                        return subprocess.CompletedProcess(command, print_status)
+                    if command[:2] == ["launchctl", "bootstrap"]:
+                        bootstraps += 1
+                        if bootstraps == 1:
+                            raise subprocess.CalledProcessError(1, command)
+                    return subprocess.CompletedProcess(command, 0)
+                with mock.patch.object(idle_update, "service_pid", return_value=None), \
+                     mock.patch("subprocess.run", side_effect=run) as calls:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        idle_update.install_prepared(self.root, self.stage, self.home)
+                self.assertEqual(bootstraps, expected)
+                # It wasn't running before, so the rollback doesn't start it.
+                self.assertFalse(any(call.args[0][:2] == ["launchctl", "kickstart"] for call in calls.call_args_list))
+                self.assertEqual(agent.read_bytes(), old_agent)
+                self.assertEqual(self.app_binary.read_bytes(), b"old app")
+
+    def test_recovery_install_clears_a_socket_parked_by_a_dead_installer(self):
+        # Killed after booting the old job out: nothing runs, and desk refuses
+        # every command while runner.update.sock exists.
+        parked = self.support / "runner.update.sock"
+        dead = socket.socket(socket.AF_UNIX)
+        dead.bind(str(parked))
+        dead.close()
+        def run(command, **kwargs):
+            if command[:2] == ["launchctl", "kickstart"]:
+                (self.support / "runner.sock").touch()
+            return subprocess.CompletedProcess(command, 0)
+        with mock.patch.object(idle_update, "service_pid", return_value=None), \
+             mock.patch("subprocess.run", side_effect=run), mock.patch("builtins.print"):
+            idle_update.install_prepared(self.root, self.stage, self.home)
+        self.assertEqual(self.app_binary.read_bytes(), b"new app")
+        self.assertFalse(os.path.lexists(parked))
 
     def test_first_install_applies_prepared_files_and_links(self):
         def run(command, **kwargs):
