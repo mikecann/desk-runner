@@ -33,15 +33,23 @@ def restore_parked_socket(path: Path):
     Call only under the exclusive startup lock, so no live installer owns it.
     desk refuses every command while the parked name exists.
     """
+    import errno
     import os
     parked = path.with_name("runner.update.sock")
     if not os.path.lexists(parked):
         return
-    if os.path.lexists(path):
-        # The new service already made its socket; the parked one is dead.
-        parked.unlink()
-    else:
-        parked.rename(path)
+    try:
+        # A link, not a rename: launchd can start Desk Runner at any moment,
+        # and a rename would put the dead socket over the one it has just made.
+        os.link(parked, path)
+    except FileExistsError:
+        pass  # the new service already made its socket; the parked one is dead
+    except OSError as error:
+        if error.errno not in (errno.EPERM, errno.ENOTSUP, errno.EXDEV):
+            raise
+        if not os.path.lexists(path):
+            parked.rename(path)
+    parked.unlink()
 
 
 @contextmanager
@@ -164,6 +172,7 @@ def _install_prepared(root, stage, home):
     import os
     import plistlib
     import shutil
+    import signal
     import subprocess
     import time
     import uuid
@@ -212,6 +221,9 @@ def _install_prepared(root, stage, home):
     loaded = False
     try:
         with guard:
+            # Signals wait until stopped says the job is out, so one that comes
+            # during the bootout still gets the rollback below.
+            held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGHUP})
             if pid:
                 subprocess.run(["launchctl", "bootout", label], check=True)
             else:
@@ -227,6 +239,7 @@ def _install_prepared(root, stage, home):
                 loaded = subprocess.run(["launchctl", "print", label], capture_output=True).returncode == 0
                 subprocess.run(["launchctl", "bootout", label], capture_output=True)
             stopped = True
+            signal.pthread_sigmask(signal.SIG_SETMASK, held)
             if pid is None:
                 sock.unlink(missing_ok=True)
             if app.exists():
@@ -307,8 +320,13 @@ if __name__ == "__main__":
     # Python only turns Ctrl-C into an exception. Without these, a TERM (an
     # agent's tool timeout) or HUP (`ssh -t` dropping) would skip the finally
     # blocks that put the parked socket back, and desk would refuse everything.
+    def stop(number, frame):
+        # Once: a second signal would cut short the rollback the first started.
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, signal.SIG_IGN)
+        sys.exit(128 + number)
     for sig in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(sig, lambda number, frame: sys.exit(128 + number))
+        signal.signal(sig, stop)
     try:
         install_prepared(args.root.resolve(), args.stage.resolve())
     except (BusyError, OSError, subprocess.SubprocessError) as error:
