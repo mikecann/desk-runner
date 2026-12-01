@@ -76,6 +76,8 @@ wait for their output pipes to close too. Redirect a background job's output
 to a file if it must survive an unexpected service shutdown. If the command is killed by a signal, they're stopped too. A
 child that moves itself into a new process group (`set -m` job control, or a
 program that calls `setsid`) has detached itself on purpose and is left alone.
+`timeout` moves itself too, so inside `desk` use `timeout --foreground` (or put
+`timeout` outside `desk`), or the command can outlive a cancel.
 
 If a reader that's still connected stops accepting output for 30 seconds, the
 service keeps the command running and discards further output. If the reader
