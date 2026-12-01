@@ -141,6 +141,13 @@ def main(request_id: str) -> int:
         command = sys.stdin.read()
     started = time.monotonic()
     try:
+        # Before connecting, not in the send below: a deleted directory isn't a
+        # lost connection with the command's result unknown, as nothing was sent.
+        cwd = os.getcwd()
+    except OSError as error:
+        report(f"Desk Runner: the current directory no longer exists ({error}); no command was submitted.")
+        return TRANSPORT_ERROR
+    try:
         client = connect_client()
     except NoGuiSession as error:
         report(f"Cannot connect to Desk Runner: {error}; no command was submitted.")
@@ -153,7 +160,7 @@ def main(request_id: str) -> int:
     failure = "connection closed before an exit status arrived"
     with client:
         try:
-            client.sendall((json.dumps({"cmd": command, "cwd": os.getcwd(), "id": request_id}) + "\n").encode())
+            client.sendall((json.dumps({"cmd": command, "cwd": cwd, "id": request_id}) + "\n").encode())
         except OSError as error:
             failure = f"connection failed: {error}"
         else:

@@ -111,6 +111,21 @@ class TransportTests(ClientHarness):
         self.assertIn(b"connection closed before an exit status arrived", result.stderr)
         self.assertNotIn(b"Traceback", result.stderr)
 
+    def test_deleted_cwd_is_not_reported_as_a_lost_connection(self):
+        gone = self.home / "gone"
+        gone.mkdir()
+        # A listener that never answers, so connecting works and only the cwd fails.
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(self.path)
+            listener.listen()
+            result = subprocess.run(["sh", "-c", 'cd "$1" && rmdir "$1" && exec "$2" "$3" ignored', "sh",
+                                     str(gone), sys.executable, str(ROOT / "desk")],
+                                    env=self.env, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 255)
+        self.assertIn(b"current directory no longer exists", result.stderr)
+        self.assertIn(b"no command was submitted", result.stderr)
+        self.assertNotIn(b"result is unknown", result.stderr)
+
     def run_socket_error(self, operation):
         entry = runpy.run_path(str(ROOT / "desk"))["main"]
         connection = mock.MagicMock()
