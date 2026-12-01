@@ -83,8 +83,9 @@ def idle_socket(path: Path, is_idle, timeout=10):
     if not is_idle():
         raise BusyError("Desk Runner is busy; leaving it running")
     parked = path.with_name("runner.update.sock")
-    path.rename(parked)
     try:
+        # Inside the try, so a signal the moment it's parked still un-parks it.
+        path.rename(parked)
         with socket.socket(socket.AF_UNIX) as barrier:
             barrier.settimeout(timeout)
             barrier.connect(str(parked))
@@ -105,7 +106,8 @@ def idle_socket(path: Path, is_idle, timeout=10):
     finally:
         # Back, or dropped if an updated server made a new one at the original
         # address: without a rename that could land on one launchd just started.
-        restore_parked_socket(path)
+        with signals_held():
+            restore_parked_socket(path)
 
 
 def service_pid(label):
@@ -258,8 +260,9 @@ def _install_prepared(root, stage, home):
                 sock.unlink(missing_ok=True)
             if app.exists():
                 app.rename(previous)
-            ready.rename(app)
-            replaced = True
+            with signals_held():
+                ready.rename(app)
+                replaced = True
             support.mkdir(parents=True, exist_ok=True)
             agent.parent.mkdir(parents=True, exist_ok=True)
             agent.write_bytes(plistlib.dumps({
@@ -287,10 +290,10 @@ def _install_prepared(root, stage, home):
             installed = True
             stopped = False
     finally:
-        if stopped:
-            # The whole rollback, however it started: a signal halfway through it
-            # left the app deleted or the job unloaded.
-            with signals_held():
+        # All of it, however it started: a signal halfway through the rollback
+        # left the app deleted or the job unloaded, and one on the way in skipped it.
+        with signals_held():
+            if stopped:
                 subprocess.run(["launchctl", "bootout", label], capture_output=True)
                 if replaced:
                     shutil.rmtree(app)
@@ -312,10 +315,10 @@ def _install_prepared(root, stage, home):
                     subprocess.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(agent)], check=True)
                 if pid:
                     subprocess.run(["launchctl", "kickstart", label], check=True, timeout=15)
-        if ready.exists():
-            shutil.rmtree(ready)
-        if installed and previous.exists():
-            shutil.rmtree(previous)
+            if ready.exists():
+                shutil.rmtree(ready)
+            if installed and previous.exists():
+                shutil.rmtree(previous)
     bins = home / ".local/bin"
     bins.mkdir(parents=True, exist_ok=True)
     for name, target in [("desk", root / "desk"), ("deskctl", old_helper)]:
@@ -339,10 +342,10 @@ if __name__ == "__main__":
     # blocks that put the parked socket back, and desk would refuse everything.
     def stop(number, frame):
         # Once: a second signal would cut short the rollback the first started.
-        for sig in (signal.SIGTERM, signal.SIGHUP):
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
             signal.signal(sig, signal.SIG_IGN)
         sys.exit(128 + number)
-    for sig in (signal.SIGTERM, signal.SIGHUP):
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, stop)
     try:
         install_prepared(args.root.resolve(), args.stage.resolve())
