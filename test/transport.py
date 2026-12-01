@@ -122,7 +122,7 @@ class TransportTests(ClientHarness):
                                      str(gone), sys.executable, str(ROOT / "desk")],
                                     env=self.env, capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 255)
-        self.assertIn(b"current directory no longer exists", result.stderr)
+        self.assertIn(b"can't read the current directory", result.stderr)
         self.assertIn(b"no command was submitted", result.stderr)
         self.assertNotIn(b"result is unknown", result.stderr)
 

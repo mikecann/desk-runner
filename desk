@@ -145,7 +145,7 @@ def main(request_id: str) -> int:
         # lost connection with the command's result unknown, as nothing was sent.
         cwd = os.getcwd()
     except OSError as error:
-        report(f"Desk Runner: the current directory no longer exists ({error}); no command was submitted.")
+        report(f"Desk Runner: can't read the current directory, which may have been deleted ({error}); no command was submitted.")
         return TRANSPORT_ERROR
     try:
         client = connect_client()
